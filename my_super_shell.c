@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include<stdio.h>
 #include<stdlib.h>
 #include<string.h>
@@ -13,9 +15,9 @@
 
 static int is_blank(const char *str)
 {
-    while(*str!='\0');
+    while(*str!='\0')
     {
-        if(*str!=" "&&*str!='\t'&&*str!='\n'&&*str!='\r')
+        if(*str!=' '&&*str!='\t'&&*str!='\n'&&*str!='\r')
         {
             return 0;
         }
@@ -49,18 +51,120 @@ typedef struct
 
 static char previous_dir[4096]="";
 
+//函数声明
+static void wait_for_child(pid_t pid);
+static void reset_child_sigint(void);
+
+static char operator_token[3];
+static int pending_operator=0;
+
+static char *next_token(char **cursor)
+{
+    char *p=*cursor;
+
+    //如果上一次扫描普通参数时，遇到了重定向符号
+    if(pending_operator)
+    {
+        pending_operator=0;
+        return operator_token;
+    }
+
+    //跳过空格和Tab
+    while(*p==' '||*p=='\t')
+    {
+        p++;
+    }
+
+    if(*p=='\0')
+    {
+        *cursor=p;
+        return NULL;
+    }
+
+    //直接识别位于当前位置的重定向符号
+    if(*p=='<'||*p=='>')
+    {
+        operator_token[0]=*p;
+        operator_token[1]='\0';
+        p++;
+
+        if(operator_token[0]=='>'&&*p=='>')
+        {
+            operator_token[1]='>';
+            operator_token[2]='\0';
+            p++;
+        }
+
+        *cursor=p;
+        return operator_token;
+    }
+
+    //读取普通参数
+    char *token=p;
+
+    while(*p!='\0'&&*p!=' '&&*p!='\t'&&*p!='<'&&*p!='>')
+    {
+        p++;
+    }
+
+    //如果遇到重定向符号，先保存它
+    if(*p=='<'||*p=='>')
+    {
+        operator_token[0]=*p;
+        operator_token[1]='\0';
+        p++;
+
+        if(operator_token[0]=='>'&&*p=='>')
+        {
+            operator_token[1]='>';
+            operator_token[2]='\0';
+            p++;
+        }
+
+        pending_operator=1;
+    }
+
+    //结束当前普通参数
+    if(p!=token)
+    {
+        char *end=token;
+
+        while(*end!='\0'&&*end!=' '&&*end!='\t'&&*end!='<'&&*end!='>')
+        {
+            end++;
+        }
+
+        if(*end!='\0')
+        {
+            if(*end==' '||*end=='\t')
+            {
+                *end='\0';
+                p++;
+            }
+            else
+            {
+                *end='\0';
+            }
+        }
+    }
+
+    *cursor=p;
+    return token;
+}
+
 static int parse_command(char *line,Command *cmd)
 {
     memset(cmd,0,sizeof(Command));
-    char *saveptr=NULL;
-    
-    char *token=strtok_r(line," \t", &saveptr);
+    pending_operator=0;
+
+    char *cursor=line;
+    char *token=next_token(&cursor);
 
     while(token!=NULL)
     {
         if(strcmp(token,"<")==0)
         {
-            token=strtok_r(NULL," \t",&saveptr);
+            token=next_token(&cursor);
 
             if(token==NULL)
             {
@@ -68,7 +172,7 @@ static int parse_command(char *line,Command *cmd)
                 return -1;
             }
 
-            if(strcmp(token,"<")==0||strcmp(token,">")==0)
+            if(strcmp(token,"<")==0||strcmp(token,">")==0||strcmp(token,">>")==0)
             {
                 fprintf(stderr,"语法错误:<后缺少文件名\n");
                 return -1;
@@ -85,11 +189,17 @@ static int parse_command(char *line,Command *cmd)
 
         else if(strcmp(token,">>")==0)
         {
-            token=strtok_r(NULL," \t",&saveptr);
+            token=next_token(&cursor);
 
-            if(token==0)
+            if(token==NULL)
             {
                 fprintf(stderr,"语法错误:>>后缺少文件名\n");
+                return -1;
+            }
+
+            if(strcmp(token,"<")==0||strcmp(token,">")==0||strcmp(token,">>")==0)
+            {
+                fprintf(stderr,"语法错误：>>后缺少文件名\n");
                 return -1;
             }
 
@@ -105,7 +215,7 @@ static int parse_command(char *line,Command *cmd)
 
         else if(strcmp(token,">")==0)
         {
-            token=strtok_r(NULL," \t",&saveptr);
+            token=next_token(&cursor);
 
             if(token==NULL)
             {
@@ -113,7 +223,7 @@ static int parse_command(char *line,Command *cmd)
                 return -1;
             }
 
-            if(strcmp(token,"<")==0 || strcmp(token,">")==0)
+            if(strcmp(token,"<")==0 || strcmp(token,">")==0||strcmp(token,">>")==0)
             {
                 fprintf(stderr,"语法错误：缺少输出文件名\n");
                 return -1;
@@ -140,7 +250,7 @@ static int parse_command(char *line,Command *cmd)
             cmd->argc++;
         }
 
-        token=strtok_r(NULL," \t",&saveptr);
+        token=next_token(&cursor);
     }
 
     cmd->argv[cmd->argc]=NULL;
@@ -166,7 +276,17 @@ static int parse_pipeline(char *line,Pipeline *pipeline)
     }
 
     //接下来最后一个符号如果是&
-    if(len>0&&line[len-1]=='&');
+
+    for(size_t i=0;i<len;i++)
+    {
+        if(line[i]=='&'&&i!=len-1)
+        {
+            fprintf(stderr,"语法错误：&只能出现在命令末尾\n");
+            return -1;
+        }
+    }
+
+    if(len>0&&line[len-1]=='&')
     {
         //先把这个信息记录下来
         pipeline->background=1;
@@ -301,6 +421,8 @@ static void execute_command(Command *cmd,int background)
     //成功进入
     if(pid==0)
     {
+        reset_child_sigint();
+
         if(cmd->input_file!=NULL)
         {
             int fd=open(cmd->input_file,O_RDONLY);
@@ -372,7 +494,7 @@ static void execute_command(Command *cmd,int background)
         else
         {
             //前台命令：等待子进程结束
-            waitpid(pid,NULL,0);
+            wait_for_child(pid);
         }
     }
 }
@@ -419,6 +541,8 @@ static void execute_pipeline(Pipeline *pipeline)
 
         if(pid==0)
         {
+            reset_child_sigint();
+
             if(i>0)
             {
                 if(dup2(pipes[i-1][0],STDIN_FILENO)==-1)
@@ -442,14 +566,78 @@ static void execute_pipeline(Pipeline *pipeline)
                 close(pipes[j][0]);
                 close(pipes[j][1]);
             }
+            
+            Command *cmd=&pipeline->commands[i];
+
+            if(cmd->input_file!=NULL)
+            {
+                int fd=open(cmd->input_file,O_RDONLY);
+
+                if(fd==-1)
+                {
+                    perror("open input");
+                    _exit(1);
+                }
+
+                if(dup2(fd,STDIN_FILENO)==-1)
+                {
+                    perror("dup2 input");
+                    close(fd);
+                    _exit(1);
+                }
+                close(fd);
+            }
+
+            if(cmd->output_file!=NULL)
+            {
+                int flags=O_WRONLY|O_CREAT;
+
+                if(cmd->append)
+                flags|=O_APPEND;
+
+                else
+                flags|=O_TRUNC;
+
+                int fd=open(cmd->output_file,flags,0644);
+
+                if(fd==-1)
+                {
+                    perror("open output");
+                    _exit(1);
+                }
+
+                if(dup2(fd,STDOUT_FILENO)==-1)
+                {
+                    perror("dup2 output");
+                    close(fd);
+                    _exit(1);
+                }
+                close(fd);
+            }
+
+            execvp(cmd->argv[0],cmd->argv);
+
+            perror(cmd->argv[0]);
+            _exit(127);
         }
+        else
+        {
+            pids[started]=pid;
+            started++;
+        }
+    }
+
+    for(int i=0;i<count-1;i++)
+    {
+        close(pipes[i][0]);
+        close(pipes[i][1]);
     }
 
     if(!pipeline->background)
     {
         for(int i=0;i<started;i++)
         {
-            waitpid(pids[i],NULL,0);
+            wait_for_child(pids[i]);
         }
     }
     else
@@ -467,15 +655,76 @@ static void sigchld_handle(int signo)
     }
 }
 
+//等待指定子进程结束
+static void wait_for_child(pid_t pid)
+{
+    while(waitpid(pid,NULL,0)==-1)
+    {
+        if(errno==EINTR)
+        {
+            continue;
+        }
+
+        if(errno==ECHILD)
+        {
+            //子进程可能已经被SIGCHLD处理函数回收；
+            return;
+        }
+
+        perror("waitpid");
+        return;
+    }
+}
+
+static void reset_child_sigint(void)
+{
+    struct sigaction sa;
+
+    memset(&sa,0,sizeof(sa));
+    sa.sa_handler=SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+
+    if(sigaction(SIGINT,&sa,NULL)==-1)
+    {
+        perror("sigaction");
+        _exit(1);
+    }
+}
 
 int main()
 {
+    //注册SIGCHLD信号处理函数
+    struct sigaction sa;
+    memset(&sa,0,sizeof(sa));
+
+    sa.sa_handler=sigchld_handle;  //指定子进程结束时调用哪个函数
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags=SA_RESTART|SA_NOCLDSTOP;
+
+    if(sigaction(SIGCHLD,&sa,NULL)==-1)
+    {
+        perror("sigaction");
+        return 1;
+    }
+
+    struct sigaction sa_int;
+    memset(&sa_int,0,sizeof(sa_int));
+
+    sa_int.sa_handler=SIG_IGN;
+    sigemptyset(&sa_int.sa_mask);
+
+    if(sigaction(SIGINT,&sa_int,NULL)==-1)
+    {
+        perror("sigaction");
+        return 1;
+    }
+
     char *line=NULL;//定义读命令的指针，一开始先初始化
     size_t capacity=0;//记录缓冲区容量
 
     while(1)
     {
-        printf("myshell$");
+        printf("myshell$ ");
         fflush(stdout);//确保该内容立即显示出来，不必等待输出缓冲区刷新
 
         ssize_t len=getline(&line,&capacity,stdin);//实际读取的字符数
@@ -485,6 +734,11 @@ int main()
             break;
         }
         line[strcspn(line,"\n")]='\0';
+
+        if(is_blank(line))
+        {
+            continue;
+        }
 
         if(strcmp(line,"exit")==0)
         {
@@ -499,7 +753,7 @@ int main()
         }
 
         //单条命令时，检查是否为内置命令cd
-        if(pipeline.command_count==1&&strcmp(pipeline.commands[0].argv[0],"cd"))
+        if(pipeline.command_count==1&&strcmp(pipeline.commands[0].argv[0],"cd")==0)
         {
             builtin_cd(&pipeline.commands[0]);
         }
